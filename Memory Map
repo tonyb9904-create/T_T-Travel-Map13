@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>Travel Memory Map</title>
+
+  <!-- Leaflet (free, no API keys) -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+
+  <style>
+    html, body { height:100%; margin:0; padding:0; }
+    body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif; background:#fff; }
+
+    #topbar{
+      position:fixed; top:0; left:0; right:0;
+      display:flex; gap:8px; align-items:center;
+      padding:10px 12px;
+      background:rgba(255,255,255,0.96);
+      backdrop-filter: blur(10px);
+      border-bottom:1px solid #eee;
+      z-index:1000;
+      flex-wrap:wrap;
+    }
+    button, select, input[type="date"]{
+      padding:10px 12px;
+      border:1px solid #ddd;
+      border-radius:12px;
+      background:#fff;
+      font-size:14px;
+    }
+    button{ cursor:pointer; }
+
+    #map{ position:absolute; top:64px; left:0; right:0; bottom:0; }
+
+    /* Gallery drawer */
+    #drawer{
+      position:fixed;
+      left:12px; right:12px;
+      bottom:12px;
+      background:rgba(255,255,255,0.96);
+      border:1px solid #eee;
+      border-radius:18px;
+      box-shadow:0 12px 30px rgba(0,0,0,0.12);
+      z-index:1100;
+      overflow:hidden;
+      max-height:48vh;
+    }
+    #drawerHeader{
+      display:flex; justify-content:space-between; align-items:center;
+      padding:10px 12px;
+      border-bottom:1px solid #eee;
+    }
+    #drawerTitle{ font-weight:700; font-size:14px; }
+    #list{
+      overflow:auto;
+      -webkit-overflow-scrolling: touch;
+      max-height:40vh;
+    }
+    .item{
+      padding:10px 12px;
+      border-bottom:1px solid #f0f0f0;
+      display:flex;
+      justify-content:space-between;
+      gap:10px;
+    }
+    .item:last-child{ border-bottom:none; }
+    .itemMain{ min-width:0; }
+    .itemName{
+      font-weight:700; font-size:14px;
+      white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+      margin-bottom:4px;
+    }
+    .itemMeta{ font-size:12px; color:#666; }
+    .badge{
+      font-size:12px;
+      padding:6px 10px;
+      border-radius:999px;
+      border:1px solid #ddd;
+      height:fit-content;
+      white-space:nowrap;
+    }
+
+    /* Tiny error box for iOS debugging */
+    #err{
+      position:fixed;
+      left:12px; right:12px; bottom:12px;
+      background:#fff0f0;
+      border:1px solid #ffb3b3;
+      color:#7a0000;
+      padding:10px 12px;
+      border-radius:12px;
+      font-size:13px;
+      display:none;
+      z-index:2000;
+      white-space:pre-wrap;
+    }
+
+    /* Keep Leaflet controls below topbar on iOS */
+    .leaflet-top.leaflet-left { top: 70px; }
+  </style>
+</head>
+
+<body>
+  <div id="topbar">
+    <button id="addBtn" type="button">Add Memory</button>
+
+    <select id="typeSel">
+      <option value="been">Been (Blue)</option>
+      <option value="plan">Planning (Red)</option>
+    </select>
+
+    <input id="dateSel" type="date" />
+
+    <button id="exportBtn" type="button">Export</button>
+    <button id="importBtn" type="button">Import</button>
+    <input id="importFile" type="file" accept="application/json" style="display:none" />
+  </div>
+
+  <div id="map"></div>
+
+  <div id="drawer">
+    <div id="drawerHeader">
+      <div id="drawerTitle">Memories</div>
+      <button id="toggleDrawer" type="button">Hide</button>
+    </div>
+    <div id="list"></div>
+  </div>
+
+  <div id="err"></div>
+
+  <script>
+    // --- iOS-friendly error surfacing ---
+    const errBox = document.getElementById('err');
+    function showErr(msg) {
+      if (!msg) { errBox.style.display = 'none'; errBox.textContent = ''; return; }
+      errBox.style.display = 'block';
+      errBox.textContent = msg;
+    }
+    window.addEventListener('error', (e) => showErr(`JS Error: ${e.message}\n${e.filename}:${e.lineno}:${e.colno}`));
+    window.addEventListener('unhandledrejection', (e) => showErr(`Promise Error: ${e.reason}`));
+
+    // --- Data ---
+    const STORAGE_KEY = "travel_memories_leaflet_v1";
+    const typeSel = document.getElementById("typeSel");
+    const dateSel = document.getElementById("dateSel");
+    dateSel.valueAsDate = new Date();
+
+    function loadMemories() {
+      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); }
+      catch { return []; }
+    }
+    function saveMemories(mem) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(mem));
+    }
+
+    function colorFor(type) {
+      return type === "been" ? "#1e5eff" : "#ff2d2d";
+    }
+    function labelFor(type) {
+      return type === "been" ? "Been" : "Planning";
+    }
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fileToDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // iOS: picker must be triggered by a user gesture
+    async function pickPhotosFromCameraRoll() {
+      return new Promise((resolve) => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+        input.multiple = true;
+        input.onchange = async () => {
+          const files = Array.from(input.files || []);
+          const photos = [];
+          for (const f of files) {
+            const dataUrl = await fileToDataUrl(f);
+            photos.push({ dataUrl, caption: "" });
+          }
+          resolve(photos);
+        };
+        input.click();
+      });
+    }
+
+    // --- Leaflet map ---
+    const map = L.map('map', {
+      zoomControl: true,
+      tap: true
+    }).setView([39.5, -98.35], 4);
+
+    // OpenStreetMap tiles (free)
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    let leafletMarkers = []; // same index as memories
+
+    function clearMarkers() {
+      leafletMarkers.forEach(m => map.removeLayer(m));
+      leafletMarkers = [];
+    }
+
+    function openMemory(idx) {
+      const mem = loadMemories();
+      const m = mem[idx];
+      if (!m) return;
+
+      map.setView([m.lat, m.lng], Math.max(map.getZoom(), 6), { animate: true });
+
+      const photosHtml = (m.photos || []).map((p, i) => `
+        <div style="margin:8px 0;">
+          <img src="${p.dataUrl}" style="width:100%;max-width:300px;border-radius:12px;display:block;" />
+          <div style="display:flex;gap:8px;align-items:center;margin-top:6px;">
+            <input
+              data-photo-idx="${i}"
+              value="${escapeHtml(p.caption || "")}"
+              placeholder="Caption (optional)"
+              style="flex:1; padding:8px 10px; border:1px solid #ddd; border-radius:10px; font-size:13px;"
+            />
+            <button onclick="window.__removePhoto(${idx}, ${i})"
+              style="padding:8px 10px;border-radius:10px;border:1px solid #ddd;background:#fff;">Remove</button>
+          </div>
+        </div>
+      `).join("");
+
+      const popupHtml = `
+        <div style="max-width:320px;">
+          <div style="font-weight:800;font-size:15px;margin-bottom:4px;">${escapeHtml(m.title || "Memory")}</div>
+          <div style="font-size:12px;color:#555;margin-bottom:10px;">
+            ${labelFor(m.type)} • ${escapeHtml(m.date || "")}
+          </div>
+
+          <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <button onclick="window.__addPhotos(${idx})"
+              style="padding:8px 10px;border-radius:10px;border:1px solid #ddd;background:#fff;">Add Photos</button>
+            <button onclick="window.__editMemory(${idx})"
+              style="padding:8px 10px;border-radius:10px;border:1px solid #ddd;background:#fff;">Edit</button>
+            <button onclick="window.__deleteMemory(${idx})"
+              style="padding:8px 10px;border-radius:10px;border:1px solid #ddd;background:#fff;">Delete</button>
+          </div>
+
+          ${photosHtml || `<div style="font-size:12px;color:#777;">No photos yet. Tap “Add Photos”.</div>`}
+
+          <div style="margin-top:10px;">
+            <button onclick="window.__saveCaptions(${idx})"
+              style="width:100%; padding:10px 12px;border-radius:12px;border:1px solid #ddd;background:#fff;font-weight:700;">
+              Save Captions
+            </button>
+          </div>
+        </div>
+      `;
+
+      const marker = leafletMarkers[idx];
+      if (marker) marker.bindPopup(popupHtml).openPopup();
+    }
+
+    function renderMarkersAndList() {
+      const mem = loadMemories();
+
+      // Markers
+      clearMarkers();
+      mem.forEach((m, idx) => {
+        const marker = L.circleMarker([m.lat, m.lng], {
+          radius: 8,
+          color: "#ffffff",
+          weight: 2,
+          fillColor: colorFor(m.type),
+          fillOpacity: 1
+        }).addTo(map);
+
+        marker.on("click", () => openMemory(idx));
+        leafletMarkers.push(marker);
+      });
+
+      // Gallery list
+      const list = document.getElementById("list");
+      list.innerHTML = "";
+      if (!mem.length) {
+        list.innerHTML = `<div style="padding:12px;color:#777;font-size:13px;">No memories yet. Tap “Add Memory”.</div>`;
+        return;
+      }
+
+      const sorted = mem.map((m, idx) => ({ m, idx }))
+        .sort((a,b) => (a.m.date || "").localeCompare(b.m.date || ""));
+
+      sorted.forEach(({m, idx}) => {
+        const div = document.createElement("div");
+        div.className = "item";
+        div.innerHTML = `
+          <div class="itemMain">
+            <div class="itemName">${escapeHtml(m.title || "Memory")}</div>
+            <div class="itemMeta">${escapeHtml(m.date || "")} • ${(m.photos||[]).length} photo(s)</div>
+          </div>
+          <div class="badge" style="border-color:${colorFor(m.type)}; color:${colorFor(m.type)};">
+            ${labelFor(m.type)}
+          </div>
+        `;
+        div.addEventListener("click", () => openMemory(idx));
+        list.appendChild(div);
+      });
+    }
+
+    // --- Add memory flow ---
+    let addMode = false;
+
+    document.getElementById("addBtn").addEventListener("click", async () => {
+      showErr("");
+      addMode = true;
+
+      const type = typeSel.value;
+      const title = prompt("Memory name/title?") || "";
+      const date = dateSel.value || new Date().toISOString().slice(0,10);
+
+      alert("Tap the map where you want to drop the pin.");
+      map.once("click", async (e) => {
+        try {
+          const addPhotosNow = confirm("Add photos now from your iPad camera roll?");
+          const photos = addPhotosNow ? await pickPhotosFromCameraRoll() : [];
+
+          const mem = loadMemories();
+          mem.push({
+            type,
+            title,
+            date,
+            lat: e.latlng.lat,
+            lng: e.latlng.lng,
+            photos
+          });
+          saveMemories(mem);
+          renderMarkersAndList();
+        } finally {
+          addMode = false;
+        }
+      });
+    });
+
+    // --- Edit/Delete/Photos/Captions ---
+    window.__editMemory = (idx) => {
+      const mem = loadMemories();
+      if (!mem[idx]) return;
+
+      const newTitle = prompt("Edit name/title:", mem[idx].title || "") ?? mem[idx].title;
+      const newDate = prompt("Edit date (YYYY-MM-DD):", mem[idx].date || "") ?? mem[idx].date;
+      const toggleType = confirm("Switch Been/Planning? (OK = toggle, Cancel = keep)");
+
+      mem[idx].title = newTitle;
+      mem[idx].date = newDate;
+      if (toggleType) mem[idx].type = mem[idx].type === "been" ? "plan" : "been";
+
+      saveMemories(mem);
+      renderMarkersAndList();
+      openMemory(idx);
+    };
+
+    window.__deleteMemory = (idx) => {
+      const mem = loadMemories();
+      if (!mem[idx]) return;
+      if (!confirm("Delete this memory?")) return;
+      mem.splice(idx, 1);
+      saveMemories(mem);
+      renderMarkersAndList();
+    };
+
+    window.__addPhotos = async (idx) => {
+      const mem = loadMemories();
+      if (!mem[idx]) return;
+      const more = await pickPhotosFromCameraRoll();
+      mem[idx].photos = (mem[idx].photos || []).concat(more);
+      saveMemories(mem);
+      renderMarkersAndList();
+      openMemory(idx);
+    };
+
+    window.__removePhoto = (memIdx, photoIdx) => {
+      const mem = loadMemories();
+      if (!mem[memIdx]) return;
+      mem[memIdx].photos = (mem[memIdx].photos || []);
+      mem[memIdx].photos.splice(photoIdx, 1);
+      saveMemories(mem);
+      renderMarkersAndList();
+      openMemory(memIdx);
+    };
+
+    window.__saveCaptions = (memIdx) => {
+      const mem = loadMemories();
+      if (!mem[memIdx]) return;
+
+      const inputs = document.querySelectorAll('input[data-photo-idx]');
+      inputs.forEach((inp) => {
+        const i = Number(inp.getAttribute("data-photo-idx"));
+        if (!Number.isNaN(i) && mem[memIdx].photos?.[i]) {
+          mem[memIdx].photos[i].caption = inp.value || "";
+        }
+      });
+
+      saveMemories(mem);
+      alert("Captions saved!");
+      renderMarkersAndList();
+      openMemory(memIdx);
+    };
+
+    // --- Export/Import JSON ---
+    document.getElementById("exportBtn").addEventListener("click", () => {
+      const data = localStorage.getItem(STORAGE_KEY) || "[]";
+      const blob = new Blob([data], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "travel-memories.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("importBtn").addEventListener("click", () => {
+      document.getElementById("importFile").click();
+    });
+
+    document.getElementById("importFile").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      try {
+        JSON.parse(text);
+        localStorage.setItem(STORAGE_KEY, text);
+        renderMarkersAndList();
+        alert("Imported!");
+      } catch {
+        alert("That file isn't valid JSON.");
+      }
+      e.target.value = "";
+    });
+
+    // --- Drawer show/hide ---
+    const toggleDrawer = document.getElementById("toggleDrawer");
+    let drawerVisible = true;
+    toggleDrawer.addEventListener("click", () => {
+      drawerVisible = !drawerVisible;
+      document.getElementById("list").style.display = drawerVisible ? "block" : "none";
+      toggleDrawer.textContent = drawerVisible ? "Hide" : "Show";
+    });
+
+    // Initial render
+    renderMarkersAndList();
+  </script>
+</body>
+</html>
